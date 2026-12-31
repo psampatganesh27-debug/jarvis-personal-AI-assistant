@@ -638,6 +638,7 @@ def _play_mci_file(
     *,
     stop_event: threading.Event | None = None,
     on_start: Callable[[], None] | None = None,
+    ignore_stop: bool = False,
 ) -> bool:
     """Fast Windows audio playback via winmm MCI on the active output device."""
     if os.name != "nt":
@@ -646,6 +647,8 @@ def _play_mci_file(
     ev = stop_event if stop_event is not None else _stop_event
 
     def _stopped() -> bool:
+        if ignore_stop:
+            return bool(stop_event is not None and stop_event.is_set())
         return is_stop_requested() or ev.is_set()
 
     try:
@@ -710,10 +713,17 @@ def _play_wav_sounddevice(
     device: int | None,
     stop_event: threading.Event | None = None,
     on_start: Callable[[], None] | None = None,
+    ignore_stop: bool = False,
 ) -> bool:
     """Plays a WAV file directly on a chosen sounddevice output device in cancellable blocks."""
     ev = stop_event if stop_event is not None else _stop_event
-    if is_stop_requested() or ev.is_set():
+
+    def _stopped() -> bool:
+        if ignore_stop:
+            return bool(stop_event is not None and stop_event.is_set())
+        return is_stop_requested() or ev.is_set()
+
+    if _stopped():
         return True
     import numpy as np
     import sounddevice as sd
@@ -740,7 +750,7 @@ def _play_wav_sounddevice(
             except Exception:
                 pass
         for offset in range(0, len(audio), block):
-            if is_stop_requested() or ev.is_set():
+            if _stopped():
                 break
             stream.write(audio[offset : offset + block])
     return True
@@ -751,6 +761,7 @@ def play_wav_mci(
     *,
     stop_event: threading.Event | None = None,
     on_start: Callable[[], None] | None = None,
+    ignore_stop: bool = False,
 ) -> bool:
     """Plays a WAV on the configured laptop speaker (via sounddevice) or default MCI output."""
     requested_spec = get_tts_output_device_spec()
@@ -768,6 +779,7 @@ def play_wav_mci(
                     device=device_idx,
                     stop_event=stop_event,
                     on_start=on_start,
+                    ignore_stop=ignore_stop,
                 )
             except Exception as exc:
                 logger.log_event(
@@ -787,11 +799,19 @@ def play_wav_mci(
                 ok=False,
             )
 
-    if _play_mci_file(wav_path, "waveaudio", stop_event=stop_event, on_start=on_start):
+    if _play_mci_file(
+        wav_path,
+        "waveaudio",
+        stop_event=stop_event,
+        on_start=on_start,
+        ignore_stop=ignore_stop,
+    ):
         return True
     # Fallback: sounddevice playback on default output if MCI waveaudio fails.
     ev = stop_event if stop_event is not None else _stop_event
-    if is_stop_requested() or ev.is_set():
+    if not ignore_stop and (is_stop_requested() or ev.is_set()):
+        return True
+    if ignore_stop and stop_event is not None and stop_event.is_set():
         return True
     try:
         return _play_wav_sounddevice(
@@ -799,6 +819,7 @@ def play_wav_mci(
             device=None,
             stop_event=stop_event,
             on_start=on_start,
+            ignore_stop=ignore_stop,
         )
     except Exception:
         return False

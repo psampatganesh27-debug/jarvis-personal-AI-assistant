@@ -525,16 +525,25 @@ def _get_or_create_chime_wav(notes: tuple[tuple[int, int], ...]) -> Path:
 
 def _play_wav_default_output(wav_path: Path) -> bool:
     """Plays a chime WAV on the configured laptop speaker (if set) or default Windows output."""
+    ok, _backend, _device = _play_chime_wav(wav_path)
+    return ok
+
+
+def _play_chime_wav(wav_path: Path) -> tuple[bool, str, str]:
+    """Plays a chime WAV ignoring stale TTS stop flags and returns (ok, backend, device)."""
     try:
         import voice
 
-        if voice.get_tts_output_device_spec() is not None:
-            return bool(voice.play_wav_mci(wav_path))
+        spec = voice.get_tts_output_device_spec()
+        if spec is not None:
+            _dev_idx, dev_desc = voice.resolve_output_device(spec)
+            if voice.play_wav_mci(wav_path, ignore_stop=True):
+                return True, "voice_routed", dev_desc
     except Exception:
         pass
 
     if sys.platform == "win32":
-        # Primary: WinMM MCI waveaudio with blocking "wait".
+        # Primary default: WinMM MCI waveaudio with blocking "wait".
         try:
             winmm = ctypes.windll.winmm
             alias = f"jarvis_chime_{uuid.uuid4().hex[:8]}"
@@ -553,7 +562,7 @@ def _play_wav_default_output(wav_path: Path) -> bool:
                         winmm.mciSendStringW(f"play {alias} wait", buf, len(buf), 0)
                     )
                     if play_rc == 0:
-                        return True
+                        return True, "mci_default", "default"
                 finally:
                     winmm.mciSendStringW(f"close {alias}", buf, len(buf), 0)
         except Exception:
@@ -570,7 +579,7 @@ def _play_wav_default_output(wav_path: Path) -> bool:
                 )
             )
             if ok:
-                return True
+                return True, "playsound", "default"
         except Exception:
             pass
 
@@ -588,9 +597,29 @@ def _play_wav_default_output(wav_path: Path) -> bool:
         audio = np.frombuffer(frames, dtype=np.int16).reshape(-1, channels)
         with sd.OutputStream(samplerate=sr, channels=channels, dtype="int16") as stream:
             stream.write(audio)
-        return True
+        return True, "sounddevice_default", "default"
     except Exception:
-        return False
+        return False, "none", "default"
+
+
+def _play_chime_fallback_tone(notes: tuple[tuple[int, int], ...]) -> tuple[bool, str]:
+    """Synthesizes a system beep fallback if WAV chime playback fails."""
+    if sys.platform != "win32":
+        return False, "none"
+    try:
+        import winsound
+
+        for freq_hz, duration_ms in notes:
+            winsound.Beep(max(37, min(32767, int(freq_hz))), max(40, int(duration_ms)))
+        return True, "winsound_beep"
+    except Exception:
+        try:
+            import winsound
+
+            winsound.MessageBeep(winsound.MB_OK)
+            return True, "winsound_messagebeep"
+        except Exception:
+            return False, "none"
 
 
 def _play_chime(
@@ -598,18 +627,54 @@ def _play_chime(
     *,
     background: bool = False,
 ) -> None:
-    """Plays a cached two-tone chime WAV on the default audio output, failing quietly."""
+    """Plays a cached two-tone chime WAV on the resolved output device with fallback & logging."""
     if not notes or not _get_chimes_enabled():
         return
 
     def _play_seq() -> None:
+        t0 = time.monotonic()
+        wav_path: Path | None = None
         try:
             wav_path = _get_or_create_chime_wav(notes)
-            if not _play_wav_default_output(wav_path):
+            if not wav_path.exists() or wav_path.stat().st_size <= 44:
+                _chime_wav_cache.pop(notes, None)
+                wav_path = _get_or_create_chime_wav(notes)
+
+            ok, backend, device_desc = _play_chime_wav(wav_path)
+            if not ok:
+                # Try regenerating once if cached file was corrupt, else fall back to system tone.
+                _chime_wav_cache.pop(notes, None)
+                try:
+                    if wav_path.exists():
+                        wav_path.unlink()
+                    wav_path = _get_or_create_chime_wav(notes)
+                    ok, backend, device_desc = _play_chime_wav(wav_path)
+                except Exception:
+                    ok = False
+
+            if not ok:
+                ok, backend = _play_chime_fallback_tone(notes)
+                device_desc = "system_fallback"
+
+            elapsed_ms = max(0, int((time.monotonic() - t0) * 1000))
+            if ok:
+                logger.log_event(
+                    "chime_played",
+                    tier="TIER_1_AUTO",
+                    detail=(
+                        f"backend={backend} device={device_desc} "
+                        f"file={wav_path.name} elapsed_ms={elapsed_ms}"
+                    ),
+                    ok=True,
+                )
+            else:
                 logger.log_event(
                     "audio_device_error",
                     tier="TIER_1_AUTO",
-                    detail=f"chime_playback_failed file={wav_path.name}",
+                    detail=(
+                        f"chime_playback_failed backend={backend} device={device_desc} "
+                        f"file={wav_path.name} elapsed_ms={elapsed_ms}"
+                    ),
                     ok=False,
                 )
         except Exception as exc:

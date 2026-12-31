@@ -609,6 +609,89 @@ class TestTrayWakeWordIntegration(unittest.TestCase):
             self.assertTrue(any(ev == "tts_output_device" for ev, _kw in logs), logs)
             self.assertTrue(any(ev == "tts_output_fallback" and kw.get("ok") is False for ev, kw in logs), logs)
 
+    def test_chime_ignores_stale_voice_stop_event_and_logs_device(self) -> None:
+        import sys
+        import tempfile
+        import types
+        import wave
+        from pathlib import Path
+        import voice
+
+        opened_streams: list[dict[str, object]] = []
+
+        class _FakeOutputStream:
+            def __init__(self, **kw: object) -> None:
+                opened_streams.append(dict(kw))
+
+            def __enter__(self) -> _FakeOutputStream:
+                return self
+
+            def __exit__(self, *_args: object) -> None:
+                pass
+
+            def write(self, _data: object) -> None:
+                pass
+
+        fake_sd = types.ModuleType("sounddevice")
+        fake_sd.OutputStream = _FakeOutputStream  # type: ignore[attr-defined]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            wav_p = Path(tmp) / "chime.wav"
+            with wave.open(str(wav_p), "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(16000)
+                wf.writeframes(b"\x01\x00" * 1600)
+            logs: list[tuple[str, dict[str, object]]] = []
+
+            # Simulate stop_speaking() right before hotkey chime (sets voice._stop_event).
+            voice.request_stop()
+            try:
+                with mock.patch.dict(sys.modules, {"sounddevice": fake_sd}), \
+                     mock.patch.dict(os.environ, {"JARVIS_TTS_LAPTOP_SPEAKER": "1", "JARVIS_CHIMES": "true"}, clear=True), \
+                     mock.patch.object(voice, "resolve_output_device", return_value=(3, "index=3 name='Speakers (Realtek(R) Audio)' api='MME'")), \
+                     mock.patch.object(tray, "_get_or_create_chime_wav", return_value=wav_p), \
+                     mock.patch.object(tray.logger, "log_event", side_effect=lambda ev, **kw: logs.append((ev, kw))):
+                    # Default ignore_stop=False still honors request_stop() for TTS barge-in.
+                    self.assertTrue(voice.play_wav_mci(wav_p))
+                    self.assertEqual(opened_streams, [])
+
+                    # Hotkey chime passes ignore_stop=True and MUST open & play on the Realtek speaker.
+                    tray._play_chime(((660, 100), (990, 110)), background=False)
+                    self.assertEqual(len(opened_streams), 1)
+                    self.assertEqual(opened_streams[0].get("device"), 3)
+            finally:
+                voice.clear_stop()
+
+        chime_events = [kw for ev, kw in logs if ev == "chime_played"]
+        self.assertEqual(len(chime_events), 1, logs)
+        self.assertIn("Speakers (Realtek(R) Audio)", str(chime_events[0].get("detail")))
+        self.assertIn("backend=voice_routed", str(chime_events[0].get("detail")))
+
+    def test_chime_falls_back_to_system_tone_when_wav_playback_fails(self) -> None:
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            wav_p = Path(tmp) / "chime.wav"
+            wav_p.write_bytes(b"0" * 128)
+            logs: list[tuple[str, dict[str, object]]] = []
+            with mock.patch.dict(os.environ, {"JARVIS_CHIMES": "true"}, clear=True), \
+                 mock.patch.object(tray, "_get_or_create_chime_wav", return_value=wav_p), \
+                 mock.patch.object(tray, "_play_chime_wav", return_value=(False, "none", "default")), \
+                 mock.patch.object(tray, "_play_chime_fallback_tone", return_value=(True, "winsound_beep")) as tone_mock, \
+                 mock.patch.object(tray.logger, "log_event", side_effect=lambda ev, **kw: logs.append((ev, kw))):
+                tray._play_chime(((660, 100), (990, 110)), background=False)
+            tone_mock.assert_called_once()
+
+        self.assertTrue(any(ev == "chime_played" and "winsound_beep" in str(kw.get("detail")) for ev, kw in logs), logs)
+
+    def test_chime_respects_jarvis_chimes_false(self) -> None:
+        with mock.patch.dict(os.environ, {"JARVIS_CHIMES": "false"}, clear=True), \
+             mock.patch.object(tray, "_play_chime_wav") as play_mock:
+            tray._play_chime(((660, 100), (990, 110)), background=False)
+            play_mock.assert_not_called()
+
     def test_wake_word_sequence_aborts_if_stopped_during_ack(self) -> None:
         with mock.patch.dict(
             os.environ,
