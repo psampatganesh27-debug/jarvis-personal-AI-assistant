@@ -1,0 +1,26 @@
+{
+  "study": {
+    "aliases": ["study mode", "open study mode"],
+    "apps": ["gemini", "books"]
+  },
+  "project": {
+    "aliases": ["project mode", "open project mode"],
+    "apps": ["vscode", "gemini", "antigravity"]
+  },
+  "music": {
+    "aliases": ["music mode", "open music mode"],
+    "apps": ["spotify", "youtube"]
+  },
+  "sports": {
+    "aliases": ["sports mode", "open sports mode"],
+    "apps": ["hot star"]
+  },
+  "gaming": {
+    "aliases": ["gaming mode", "open gaming mode"],
+    "apps": ["asphalt"]
+  },
+  "movie": {
+    "aliases": ["movie mode", "open movie mode"],
+    "apps": ["netflix", "hot star"]
+  }
+}

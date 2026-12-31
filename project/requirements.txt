@@ -1,0 +1,16 @@
+python-dotenv
+google-genai
+edge-tts
+sounddevice
+numpy
+faster-whisper
+av<19
+pystray
+Pillow
+keyboard
+piper-tts
+
+# Optional: fallback global hotkey listener & exact Windows volume control
+pynput
+pycaw
+comtypes

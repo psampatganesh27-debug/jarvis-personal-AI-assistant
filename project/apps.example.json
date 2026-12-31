@@ -1,0 +1,61 @@
+{
+  "acrobat": "C:\\Program Files\\Adobe\\Acrobat DC\\Acrobat\\Acrobat.exe",
+  "antigravity": "C:\\Users\\YourName\\AppData\\Local\\Programs\\antigravity\\Antigravity.exe",
+  "asphalt": {
+    "type": "uwp",
+    "uri": "shell:AppsFolder\\A278AB0D.Asphalt9_h6adky7gbf63m!Asphalt9"
+  },
+  "canva": "C:\\Users\\YourName\\AppData\\Local\\Programs\\Canva\\Canva.exe",
+  "gemini": "C:\\Users\\YourName\\AppData\\Local\\Google\\Gemini\\Gemini.exe",
+  "chrome": "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+  "brave browser": "C:\\Program Files\\BraveSoftware\\Brave-Browser\\Application\\brave.exe",
+  "spotify": "C:\\Users\\YourName\\AppData\\Roaming\\Spotify\\Spotify.exe",
+  "vscode": "C:\\Users\\YourName\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe",
+  "vlc": "C:\\Program Files\\VideoLAN\\VLC\\vlc.exe",
+  "books": "C:\\Users\\YourName\\Documents\\Books",
+  "github": {
+    "exe": "C:\\Program Files\\Google\\Chrome\\Application\\chrome_proxy.exe",
+    "profile": "Default",
+    "app_id": "mjoklplbddabcmpepnokjaffbmgbkkgg"
+  },
+  "netflix": {
+    "exe": "C:\\Program Files\\Google\\Chrome\\Application\\chrome_proxy.exe",
+    "profile": "Default",
+    "app_id": "eppojlglocelodeimnohnlnionkobfln"
+  },
+  "hot star": {
+    "exe": "C:\\Program Files\\Google\\Chrome\\Application\\chrome_proxy.exe",
+    "profile": "Default",
+    "app_id": "anjfggjifjlkpkdkjgabelikpnifnhoa"
+  },
+  "campustrack": {
+    "exe": "C:\\Program Files\\Google\\Chrome\\Application\\chrome_proxy.exe",
+    "profile": "Default",
+    "app_id": "kefeemggfjfdpepjphofdhlgongkipop"
+  },
+  "docs": {
+    "exe": "C:\\Program Files\\Google\\Chrome\\Application\\chrome_proxy.exe",
+    "profile": "Default",
+    "app_id": "mpnpojknpmmopombnjdcgaaiekajbnjb"
+  },
+  "sheets": {
+    "exe": "C:\\Program Files\\Google\\Chrome\\Application\\chrome_proxy.exe",
+    "profile": "Default",
+    "app_id": "fhihpiojkbmbpdjeoajapmgkhlnakfjf"
+  },
+  "slides": {
+    "exe": "C:\\Program Files\\Google\\Chrome\\Application\\chrome_proxy.exe",
+    "profile": "Default",
+    "app_id": "kefjledonklijopmnomlcbpllchaibag"
+  },
+  "whatsapp": {
+    "exe": "C:\\Program Files\\Google\\Chrome\\Application\\chrome_proxy.exe",
+    "profile": "Default",
+    "app_id": "hnpfjngllnobngcgfapefoaidbinmjnm"
+  },
+  "youtube": {
+    "exe": "C:\\Program Files\\Google\\Chrome\\Application\\chrome_proxy.exe",
+    "profile": "Default",
+    "app_id": "agimnkijcaahngcdmfeangaknmldooml"
+  }
+}
