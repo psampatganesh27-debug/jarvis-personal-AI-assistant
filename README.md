@@ -12,7 +12,8 @@ Jarvis runs as a single-instance Windows system-tray application (`project/tray.
 - **`router.py`** — Intent router that normalizes transcripts (strips filler prefixes, fixes common STT mishearings) and dispatches local fast-path commands (scenes, apps/PWAs/folders/UWP, YouTube PWA search, web search, volume/media controls, clipboard read/copy/explain, screenshots, exact-match power actions, time/date, system status) or returns a `cloud_gemini` route.
 - **`policy.py`** — Security policy and allowlist validator (`ActionTier.TIER_1_AUTO` and `ActionTier.BLOCKED`). Loads `project/apps.json` merged over minimal defaults, blocks shell/system/registry utilities, validates Chrome `app_id` and `args`, and fails closed for non-allowlisted targets.
 - **`tools.py`** — Read-only `system_status()` tool exposed to Gemini (local clock, OS, Python version, free disk space, and whether `GEMINI_API_KEY` is set).
-- **`voice.py`** — Speech synthesis module using local **Piper** (`piper-tts` + cached ONNX model) by default for both local and Gemini replies, with automatic fallback to **Edge TTS** (`edge-tts`) when Piper is unavailable, or explicit `edge`/`off` mode via environment variables. Plays audio via WinMM MCI with `sounddevice` fallback for WAV and a PowerShell `MediaPlayer` fallback for MP3.
+- **`voice.py`** — Speech synthesis module using local **Piper** (`piper-tts` + cached ONNX model) by default for both local and Gemini replies, with automatic fallback to **Edge TTS** (`edge-tts`) when Piper is unavailable, or explicit `edge`/`off` mode via environment variables. Supports optional laptop-speaker routing via `sounddevice.OutputStream` (`JARVIS_TTS_LAPTOP_SPEAKER` / `JARVIS_TTS_OUTPUT_DEVICE`) with automatic fallback to WinMM MCI (and PowerShell `MediaPlayer` fallback for MP3).
+- **`wakeword.py`** — Optional local hands-free `"Hey Jarvis"` detector using `openwakeword` (`inference_framework="onnx"`), dedicated daemon thread capturing 16 kHz mono int16 PCM in ~80 ms frames, non-WDM-KS input device pinning, cooldown debounce, `pause()`/`resume()` mic release, throttled near-miss score logging, and stream stall detection.
 - **`logger.py`** — Structured rotating UTF-8 JSONL logger (`project/logs/jarvis.log`, 2 MB max × 3 backups) with secret redaction for API keys, tokens, JWTs, AWS keys, credentialed URLs, and secret environment variable values.
 
 ### Request Pipeline
@@ -63,11 +64,66 @@ Right-click the Jarvis tray icon to access:
 - Current status header (disabled label)
 - Standby / wake toggle (pauses or resumes tray state)
 - **Push-to-Talk / Voice Turn** (default action)
+- **Wake Word: On / Off** (live toggle for optional hands-free `"Hey Jarvis"` detection)
 - **Stop Speaking**
 - **Reset Memory**
 - **Open Logs**
 - **Restart Jarvis**
 - **Exit** (writes `project/logs/.manual_exit` so the watchdog stops cleanly)
+
+---
+
+## Wake Word & Audio Isolation
+
+Jarvis supports optional, local hands-free **`"Hey Jarvis"`** activation without replacing or delaying the **`Ctrl+Alt+J`** hotkey fallback.
+
+- **Optional ONNX wake-word detection**: Powered by `openwakeword` with `inference_framework="onnx"` (using the existing `onnxruntime` dependency—no `tflite-runtime` needed on Windows). Disabled by default (`JARVIS_WAKE_WORD=false`) and toggleable live via **Wake Word: On / Off** in the tray menu. If `openwakeword` or its model files are missing, Jarvis logs `wake_word_unavailable` and continues working normally via `Ctrl+Alt+J`.
+- **Activation flow**: When `"Hey Jarvis"` triggers while `IDLE`, Jarvis pauses and releases the wake-word mic stream, speaks a short pre-cached and silence-trimmed acknowledgment (`JARVIS_WAKE_WORD_REPLY`, default `Yes?`) via Piper, skips the redundant start chime, and opens Whisper STT capture (passing in-memory `float32` PCM and `JARVIS_WHISPER_LANG`). The wake-word stream automatically resumes only after returning to `IDLE`. Manual `Ctrl+Alt+J` presses keep the start chime and have zero acknowledgment delay.
+- **Non-WDM-KS input pinning**: Both wake-word capture and Whisper voice-turn recording share `JARVIS_WAKE_WORD_DEVICE`. Device resolution skips all `WDM-KS` devices (avoiding Windows blocking errors such as `PaErrorCode -9999`) and prefers `MME` > `DirectSound` > `WASAPI`. Pinning to the laptop's built-in microphone also prevents Bluetooth earbuds from switching into low-quality HFP hands-free mode. If the pinned STT device fails to open, Jarvis logs `stt_input_fallback` and falls back to the default mic.
+- **Laptop-speaker output isolation**: Setting `JARVIS_TTS_LAPTOP_SPEAKER=1` (or specifying `JARVIS_TTS_OUTPUT_DEVICE`) routes acknowledgments (`"Yes?"`), chimes, and Piper TTS playback directly to the internal non-WDM-KS laptop speaker via `sounddevice.OutputStream`, keeping Bluetooth media (A2DP) untouched on earbuds or room speakers. If selection or playback fails, Jarvis logs `tts_output_fallback` and falls back to the default WinMM MCI playback path.
+- **Verify device indices on your machine**: Hardware indices (for example, MME device `2` for a Realtek microphone or device `5` for Realtek speakers) are **machine-specific** and can change across machines or driver updates. Check your actual indices before pinning:
+  ```powershell
+  .\.venv\Scripts\python.exe -c "import sounddevice as sd; apis=sd.query_hostapis(); [print(i, apis[d['hostapi']]['name'], d['max_input_channels'], d['max_output_channels'], d['name']) for i, d in enumerate(sd.query_devices())]"
+  ```
+
+### Wake-Word & Audio Routing Variables (`project/.env.example`)
+
+| Variable | Default / Example | Purpose |
+| --- | --- | --- |
+| `JARVIS_WAKE_WORD` | `false` | Enable hands-free `"Hey Jarvis"` wake-word detection on startup |
+| `JARVIS_WAKE_WORD_DEVICE` | *(blank in `.env.example`; falls back to index `2` if unset)* | Non-WDM-KS input device index or name substring shared by wake word and Whisper STT |
+| `JARVIS_WAKE_WORD_THRESHOLD` | `0.5` | Detection score threshold (`(0, 1]`) |
+| `JARVIS_WAKE_WORD_REPLY` | `Yes?` | Short spoken acknowledgment played via cached Piper WAV before listening |
+| `JARVIS_WAKE_WORD_ACK_LEAD_MS` | `100` | Leading silence margin (ms) kept when trimming the acknowledgment WAV |
+| `JARVIS_WAKE_WORD_NEAR_MISS_MIN` | `0.25` | Lower bound of the throttled near-miss score logging band |
+| `JARVIS_WAKE_WORD_STALL_SEC` | `4.0` | Seconds without audio frames before logging a stall and requesting stream reopen |
+| `JARVIS_TTS_LAPTOP_SPEAKER` | *(commented/unset; `1` to enable)* | Set to `1` to route ack/TTS/chimes to the internal Realtek laptop speaker |
+| `JARVIS_TTS_OUTPUT_DEVICE` | *(blank/commented)* | Explicit non-WDM-KS output device index or name substring override |
+
+Example snippet for `project/.env` (no spaces around `=`):
+
+```dotenv
+JARVIS_WAKE_WORD=false
+JARVIS_WAKE_WORD_DEVICE=
+JARVIS_WAKE_WORD_THRESHOLD=0.5
+JARVIS_WAKE_WORD_REPLY=Yes?
+JARVIS_WAKE_WORD_ACK_LEAD_MS=100
+JARVIS_WAKE_WORD_NEAR_MISS_MIN=0.25
+JARVIS_WAKE_WORD_STALL_SEC=4.0
+# JARVIS_TTS_LAPTOP_SPEAKER=1
+# JARVIS_TTS_OUTPUT_DEVICE=
+```
+
+### Troubleshooting & Tuning
+
+- **Why a full Exit & relaunch is required after editing `.env`**: Clicking **Restart Jarvis** in the tray menu calls `subprocess.Popen(..., env=dict(os.environ))` (or lets the watchdog respawn with the inherited environment), and `load_dotenv()` defaults to `override=False`. As a result, edited values in `project/.env` are ignored on a tray restart—choose **Exit** and launch Jarvis fresh to load `.env` changes.
+- **Tuning `JARVIS_WAKE_WORD_THRESHOLD`**: Adjust in **`0.05` steps** based on `wake_word_near_miss` scores in `project/logs/jarvis.log`. Try lowering toward `0.35`–`0.45` for quieter or farther-field speech, or raising above `0.5` (e.g., `0.55`–`0.65`) if room/media audio causes false triggers.
+- **Diagnosing missed wakes or audio drops**: Inspect `project/logs/jarvis.log` for:
+  - `wake_word_near_miss` — throttled peak scores inside `[JARVIS_WAKE_WORD_NEAR_MISS_MIN, threshold)` (confirms the mic is live and helps pick a threshold).
+  - `wake_word_stream_stall` — no frames received for longer than `JARVIS_WAKE_WORD_STALL_SEC` (flags `auto_recovery=reopen_requested`).
+  - `wake_word_stream_status` / `wake_word_stream_error` / `wake_word_predict_error` — rate-limited audio overflow, PortAudio, or ONNX inference errors.
+  - `wake_word_activation_timing` & `wake_word_ack_done` — `pause_stream_ms`, `ack_ms`, `cache_hit`, and `total_activation_ms`.
+  - `stt_input_fallback` / `tts_output_fallback` — confirms whether a pinned device failed and fell back to the Windows default.
 
 ---
 
@@ -221,8 +277,8 @@ Both log output (`jarvis.log`) and clipboard explanation checks (`router.contain
 
 ### What Stays Local vs. Safe to Commit
 
-- **Local only (gitignored)**: `.env`, `project/apps.json`, `project/logs/`, `**/models/piper/*.onnx*`, `.venv/`, `__pycache__/`, `*.pyc`
-- **Safe to commit**: Source modules (`project/*.py`), `project/apps.example.json`, `project/scenes.json`, `project/requirements.txt`, `project/scripts/*.ps1`, unit tests (`project/test_*.py`), `.gitignore`, and `README.md`
+- **Local only (gitignored)**: `.env`, `project/apps.json`, `project/logs/`, `**/models/piper/*.onnx*`, `**/models/openwakeword/`, `**/models/wakeword/`, `*.tflite`, `.venv/`, `__pycache__/`, `*.pyc`
+- **Safe to commit**: Source modules (`project/*.py`), `project/.env.example`, `project/apps.example.json`, `project/scenes.json`, `project/requirements.txt`, `project/scripts/*.ps1`, unit tests (`project/test_*.py`), `.gitignore`, and `README.md`
 
 ### Troubleshooting
 
@@ -252,6 +308,7 @@ Current test files in `project/`:
 - `test_power_commands.py` — Exact-match Shutdown/Restart validation, rejection of unrelated phrases, and tray shutdown sequence
 - `test_scenes.py` — Scene loading/reload fallback, running-app skipping, folder/UWP entries, optional volume, error isolation, and non-interference
 - `test_screenshot.py` — Filename formatting/collision handling, folder fallback, background capture worker, and overlay behavior
+- `test_wakeword.py` — ONNX initialization, threshold/cooldown, pause/resume mic release, non-WDM-KS device resolution, STT pinning/fallback, laptop-speaker TTS routing/fallback, ack caching/trimming, start-chime skip, timing logs, and diagnostics
 - `test_youtube_pwa.py` — YouTube PWA launch argv, fallback warnings on malformed/missing entries, and tray deferred launch fallback
 
 ### Contributing
