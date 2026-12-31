@@ -6,4 +6,7 @@ logs/
 timers.json
 notes/
 **/models/piper/*.onnx*
+**/models/openwakeword/
+**/models/wakeword/
+*.tflite
 project/apps.json

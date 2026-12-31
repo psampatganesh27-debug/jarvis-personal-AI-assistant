@@ -33,6 +33,7 @@ from typing import Any
 import logger
 import router
 import tools
+import wakeword
 
 PROJECT_DIR = Path(__file__).resolve().parent
 WORKSPACE_DIR = PROJECT_DIR.parent
@@ -159,6 +160,11 @@ def _clear_manual_exit_sentinel() -> None:
 ENV_PATH = PROJECT_DIR / ".env"
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_WHISPER_MODEL = "base"
+DEFAULT_WHISPER_LANG = "en"
+DEFAULT_WAKE_ACK_LEAD_MS = 100
+DEFAULT_WAKE_ACK_TRAIL_MS = 40
+_WAKE_ACK_SILENCE_THRESHOLD = 250
+_WAKE_ACK_CACHE_DIR = Path(tempfile.gettempdir()) / "jarvis_wake_ack"
 DEFAULT_MEMORY_TURNS = 14
 DEFAULT_PILL_POS = "top_center"
 DEFAULT_PILL_DONE_MS = 700
@@ -326,6 +332,73 @@ def _get_whisper_model_name() -> str:
     return value or DEFAULT_WHISPER_MODEL
 
 
+def _get_whisper_language() -> str | None:
+    """Returns configured Whisper language from JARVIS_WHISPER_LANG (default: 'en'; ''/'auto' -> None)."""
+    raw = os.getenv("JARVIS_WHISPER_LANG")
+    if raw is None:
+        return DEFAULT_WHISPER_LANG
+    cleaned = raw.strip().lower()
+    if not cleaned or cleaned == "auto":
+        return None
+    return cleaned
+
+
+def _get_wake_ack_lead_ms() -> int:
+    """Reads leading silence margin for trimmed wake-word ack WAV (default: 100 ms for BT safety)."""
+    raw = (os.getenv("JARVIS_WAKE_WORD_ACK_LEAD_MS") or str(DEFAULT_WAKE_ACK_LEAD_MS)).strip()
+    try:
+        val = int(raw)
+    except ValueError:
+        val = DEFAULT_WAKE_ACK_LEAD_MS
+    return max(0, min(400, val))
+
+
+def _trim_wav_silence(
+    wav_path: Path,
+    *,
+    lead_ms: int = DEFAULT_WAKE_ACK_LEAD_MS,
+    trail_ms: int = DEFAULT_WAKE_ACK_TRAIL_MS,
+    threshold: int = _WAKE_ACK_SILENCE_THRESHOLD,
+) -> tuple[float, float]:
+    """Trims dead leading/trailing silence from a mono int16 PCM WAV, preserving safe margins."""
+    import wave
+
+    import numpy as np
+
+    with wave.open(str(wav_path), "rb") as wf:
+        channels = wf.getnchannels()
+        sampwidth = wf.getsampwidth()
+        sr = wf.getframerate()
+        raw = wf.readframes(wf.getnframes())
+
+    if channels != 1 or sampwidth != 2 or sr <= 0 or not raw:
+        return 0.0, 0.0
+
+    samples = np.frombuffer(raw, dtype=np.int16)
+    orig_ms = (len(samples) / sr) * 1000.0
+    nz = np.where(np.abs(samples) >= threshold)[0]
+    if len(nz) == 0:
+        return orig_ms, orig_ms
+
+    lead_samples = max(0, int(sr * (lead_ms / 1000.0)))
+    trail_samples = max(0, int(sr * (trail_ms / 1000.0)))
+    start = max(0, int(nz[0]) - lead_samples)
+    end = min(len(samples), int(nz[-1]) + 1 + trail_samples)
+    if start == 0 and end >= len(samples):
+        return orig_ms, orig_ms
+
+    trimmed = samples[start:end]
+    new_ms = (len(trimmed) / sr) * 1000.0
+    tmp_path = wav_path.with_suffix(".wav.trim.tmp")
+    with wave.open(str(tmp_path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(trimmed.tobytes())
+    os.replace(tmp_path, wav_path)
+    return orig_ms, new_ms
+
+
 def _write_wav_pcm16(path: Path, audio: Any, sample_rate: int = 16000, channels: int = 1) -> None:
     """Writes mono int16 PCM frames to a WAV file using stdlib wave."""
     import wave
@@ -451,7 +524,15 @@ def _get_or_create_chime_wav(notes: tuple[tuple[int, int], ...]) -> Path:
 
 
 def _play_wav_default_output(wav_path: Path) -> bool:
-    """Plays a WAV synchronously on the default Windows output device (BT/USB friendly)."""
+    """Plays a chime WAV on the configured laptop speaker (if set) or default Windows output."""
+    try:
+        import voice
+
+        if voice.get_tts_output_device_spec() is not None:
+            return bool(voice.play_wav_mci(wav_path))
+    except Exception:
+        pass
+
     if sys.platform == "win32":
         # Primary: WinMM MCI waveaudio with blocking "wait".
         try:
@@ -1945,6 +2026,15 @@ class JarvisTrayController:
         self._icon: Any | None = None
         self._icons_cache: dict[JarvisState, Any] = {}
         self._hotkey_mgr = _HotkeyManager(self.hotkey, self._on_hotkey)
+        self._wake_word_enabled: bool = wakeword.get_wake_word_enabled()
+        self._wake_word_reply: str = wakeword.get_wake_word_reply()
+        self._wake_word_lock = threading.Lock()
+        self._wake_word_ack_active = False
+        self._pending_wake_timing: dict[str, float | int] | None = None
+        self._wake_ack_cache: dict[tuple[str, str, int], Path] = {}
+        self._wake_word_detector: wakeword.WakeWordDetector = wakeword.WakeWordDetector(
+            on_detected=self._on_wake_word_detected
+        )
         self._pending_power_action: tuple[str, str, str, str, str, bool] | None = None
         self._active_workers: set[threading.Thread] = set()
         self._workers_lock = threading.Lock()
@@ -1999,6 +2089,30 @@ class JarvisTrayController:
                 pass
 
         if new_state == JarvisState.LISTENING:
+            with self._wake_word_lock:
+                wake_timing = self._pending_wake_timing
+                self._pending_wake_timing = None
+            if wake_timing is not None:
+                pause_ms = int(wake_timing["pause_stream_ms"])
+                ack_ms = int(wake_timing["ack_ms"])
+                total_activation_ms = max(
+                    0,
+                    int((time.monotonic() - float(wake_timing["detected_ts"])) * 1000),
+                )
+                logger.log_event(
+                    "wake_word_activation_timing",
+                    tier="TIER_1_AUTO",
+                    detail=(
+                        f"pause_stream_ms={pause_ms} "
+                        f"ack_ms={ack_ms} "
+                        f"total_activation_ms={total_activation_ms}"
+                    ),
+                    extra={
+                        "pause_stream_ms": pause_ms,
+                        "ack_ms": ack_ms,
+                        "total_activation_ms": total_activation_ms,
+                    },
+                )
             self._overlay.show("Listening...", _OVERLAY_ACCENT_BLUE, mode="listening")
         elif new_state == JarvisState.SPEAKING:
             if _get_pill_show_speaking():
@@ -2009,6 +2123,8 @@ class JarvisTrayController:
             self._overlay.hide(only_modes={"listening", "thinking", "speaking"})
         elif new_state == JarvisState.SLEEPING and hide_overlay:
             self._overlay.hide(force=True)
+
+        self._sync_wake_word_state()
 
     def _get_icon_image(self, state: JarvisState) -> Any:
         if state not in self._icons_cache:
@@ -2435,6 +2551,7 @@ class JarvisTrayController:
                 )
             self._overlay.hide(only_modes={"speaking", "thinking"})
             self._speech_done_event.set()
+            self._sync_wake_word_state()
 
     # ------------------------------------------------------------------
     # Microphone capture & lazy Whisper STT (no startup import/load)
@@ -2541,6 +2658,8 @@ class JarvisTrayController:
         self,
         max_seconds: int = 12,
         no_speech_timeout_sec: float = _NO_SPEECH_TIMEOUT_SEC,
+        *,
+        skip_start_chime: bool = False,
     ) -> str:
         """Captures mic audio without stdin and transcribes lazily with faster-whisper."""
         try:
@@ -2583,15 +2702,32 @@ class JarvisTrayController:
                 last_voice_ts = now
 
         self._stop_listen_event.clear()
-        # Play ascending two-tone chime before opening mic so Whisper doesn't capture it.
-        _play_chime(_LISTEN_START_CHIME, background=False)
-        try:
-            with sd.InputStream(
-                samplerate=sample_rate,
-                channels=channels,
-                dtype="int16",
-                callback=_callback,
-            ):
+        with self._wake_word_lock:
+            is_wake_turn = self._pending_wake_timing is not None
+        if not (skip_start_chime or is_wake_turn):
+            # Play ascending two-tone chime before opening mic so Whisper doesn't capture it.
+            _play_chime(_LISTEN_START_CHIME, background=False)
+        input_spec = wakeword.get_wake_word_device()
+        input_device = wakeword._resolve_input_device(input_spec, sd)
+        input_desc = wakeword.describe_audio_device(input_device, sd)
+
+        def _capture_with_device(dev: int | str | None, *, fallback: bool) -> None:
+            nonlocal start_ts, last_voice_ts
+            desc = wakeword.describe_audio_device(dev, sd)
+            logger.log_event(
+                "stt_stream_open",
+                tier="TIER_1_AUTO",
+                detail=f"device={desc} rate={sample_rate} fallback={fallback}",
+            )
+            stream_kwargs: dict[str, Any] = {
+                "samplerate": sample_rate,
+                "channels": channels,
+                "dtype": "int16",
+                "callback": _callback,
+            }
+            if dev is not None:
+                stream_kwargs["device"] = dev
+            with sd.InputStream(**stream_kwargs):
                 # Enter Listening right when mic capture actually begins.
                 self._set_state(JarvisState.LISTENING)
                 start_ts = time.monotonic()
@@ -2606,15 +2742,40 @@ class JarvisTrayController:
                     if speech_started and (now - last_voice_ts) >= trailing_silence_sec:
                         break
                     self._stop_listen_event.wait(timeout=0.05)
+
+        try:
+            _capture_with_device(input_device, fallback=False)
         except Exception as exc:
-            logger.log_event(
-                "audio_device_error",
-                tier="TIER_1_AUTO",
-                detail=f"mic_capture_error={logger.redact_secrets(str(exc))}",
-                ok=False,
-            )
-            self._notify("Jarvis", "Microphone unavailable. Check audio device.")
-            return ""
+            if input_device is not None and not frames and not self._shutdown_event.is_set():
+                logger.log_event(
+                    "stt_input_fallback",
+                    tier="TIER_1_AUTO",
+                    detail=(
+                        f"failed_device={input_desc} "
+                        f"error={logger.redact_secrets(str(exc))} fallback=default_mic"
+                    ),
+                    ok=False,
+                )
+                try:
+                    _capture_with_device(None, fallback=True)
+                except Exception as fallback_exc:
+                    logger.log_event(
+                        "audio_device_error",
+                        tier="TIER_1_AUTO",
+                        detail=f"mic_capture_error={logger.redact_secrets(str(fallback_exc))}",
+                        ok=False,
+                    )
+                    self._notify("Jarvis", "Microphone unavailable. Check audio device.")
+                    return ""
+            else:
+                logger.log_event(
+                    "audio_device_error",
+                    tier="TIER_1_AUTO",
+                    detail=f"mic_capture_error={logger.redact_secrets(str(exc))}",
+                    ok=False,
+                )
+                self._notify("Jarvis", "Microphone unavailable. Check audio device.")
+                return ""
 
         # Play descending two-tone chime right when recording stops (non-blocking).
         _play_chime(_LISTEN_STOP_CHIME, background=True)
@@ -2655,15 +2816,21 @@ class JarvisTrayController:
         if model is None:
             return ""
 
-        tmp_wav = Path(tempfile.gettempdir()) / f"jarvis_tray_in_{uuid.uuid4().hex}.wav"
         try:
-            _write_wav_pcm16(tmp_wav, audio, sample_rate=sample_rate, channels=channels)
+            pcm_f32 = (audio_f32.reshape(-1) / 32768.0).astype(np.float32, copy=False)
             try:
                 beam_size = int(os.getenv("JARVIS_WHISPER_BEAM_SIZE", "2"))
             except ValueError:
                 beam_size = 2
             beam_size = max(1, min(5, beam_size))
-            segments, _info = model.transcribe(str(tmp_wav), beam_size=beam_size, vad_filter=True)
+            lang = _get_whisper_language()
+            transcribe_kwargs: dict[str, Any] = {
+                "beam_size": beam_size,
+                "vad_filter": True,
+            }
+            if lang is not None:
+                transcribe_kwargs["language"] = lang
+            segments, _info = model.transcribe(pcm_f32, **transcribe_kwargs)
             transcript = " ".join(seg.text.strip() for seg in segments).strip()
             clean_hall = re.sub(r"[^\w\s]+", "", transcript.lower()).strip()
             if clip_rms < _LOW_ENERGY_HALLUCINATION_RMS and clean_hall in _LOW_ENERGY_HALLUCINATIONS:
@@ -2685,8 +2852,6 @@ class JarvisTrayController:
                 ok=False,
             )
             return ""
-        finally:
-            logger.remove_file_quietly(tmp_wav)
 
     # ------------------------------------------------------------------
     # Command handling & Gemini cloud fallback
@@ -3179,9 +3344,13 @@ class JarvisTrayController:
             logger.log_event("voice_turn_busy", detail="Voice turn already in progress.", ok=False)
             return
 
+        if self._wake_word_detector.is_running:
+            self._wake_word_detector.pause(wait_timeout=1.0)
+
         worker = self._spawn_worker("jarvis-voice-turn", self._run_voice_turn)
         if worker is None:
             self._turn_lock.release()
+            self._sync_wake_word_state()
 
     def _run_barge_in_turn(self) -> None:
         """Waits briefly for active playback teardown before starting a new Listening... turn."""
@@ -3275,7 +3444,10 @@ class JarvisTrayController:
                 self._set_state(JarvisState.IDLE, hide_overlay=False)
             if self.state != JarvisState.SPEAKING:
                 self._overlay.hide(only_modes={"listening", "thinking"})
+            with self._wake_word_lock:
+                self._pending_wake_timing = None
             self._turn_lock.release()
+            self._sync_wake_word_state()
 
         if pending_power is not None:
             action, confirmation, matched_phrase, tier, transcript_diag, speak_reply = pending_power
@@ -3343,6 +3515,281 @@ class JarvisTrayController:
             )
 
     # ------------------------------------------------------------------
+    # Wake word ("Hey Jarvis") integration
+    # ------------------------------------------------------------------
+
+    def _sync_wake_word_state(self) -> None:
+        """Keeps wake-word mic open only while enabled, IDLE, and not speaking/turning."""
+        detector = self._wake_word_detector
+        with self._wake_word_lock:
+            ack_active = self._wake_word_ack_active
+        should_listen = (
+            self._wake_word_enabled
+            and not self._shutdown_event.is_set()
+            and self.state == JarvisState.IDLE
+            and not self._is_speaking
+            and not ack_active
+            and not self._turn_lock.locked()
+        )
+        if not detector.is_running:
+            return
+        if should_listen:
+            detector.resume()
+        else:
+            detector.pause(wait_timeout=0.0)
+
+    def _start_wake_word_worker(self) -> None:
+        """Starts the wake-word detector off the tray thread; fails gracefully if missing."""
+        if self._shutdown_event.is_set() or not self._wake_word_enabled:
+            return
+        start_paused = (
+            self.state != JarvisState.IDLE
+            or self._is_speaking
+            or self._turn_lock.locked()
+        )
+        ok = self._wake_word_detector.start(paused=start_paused)
+        if not ok:
+            self._wake_word_enabled = False
+            self._notify("Jarvis", "Wake word unavailable (check logs/openwakeword).")
+            if self._icon is not None:
+                try:
+                    self._icon.update_menu()
+                except Exception:
+                    pass
+            return
+        self._sync_wake_word_state()
+
+    def _wake_word_menu_title(self, _item: Any) -> str:
+        return "Wake Word: On" if self._wake_word_enabled else "Wake Word: Off"
+
+    def toggle_wake_word(self) -> None:
+        """Live tray menu toggle for hands-free wake-word detection."""
+        if self._wake_word_enabled:
+            self._wake_word_enabled = False
+            self._wake_word_detector.pause(wait_timeout=0.5)
+            logger.log_event("wake_word_toggled", tier="TIER_1_AUTO", detail="enabled=False")
+        else:
+            self._wake_word_enabled = True
+            logger.log_event("wake_word_toggled", tier="TIER_1_AUTO", detail="enabled=True")
+            if self._wake_word_detector.is_running:
+                self._sync_wake_word_state()
+            else:
+                self._spawn_worker("jarvis-wake-word-start", self._start_wake_word_worker)
+
+        if self._icon is not None:
+            try:
+                self._icon.update_menu()
+            except Exception:
+                pass
+
+    def _get_or_create_wake_ack_wav(
+        self,
+        voice_mod: Any,
+        reply: str,
+        *,
+        cancel_check: Any | None = None,
+    ) -> tuple[Path | None, bool]:
+        """Returns a cached, silence-trimmed Piper WAV for the wake-word acknowledgment."""
+        import hashlib
+
+        model_path_fn = getattr(voice_mod, "get_piper_model_path", None)
+        model_key = str(model_path_fn()) if callable(model_path_fn) else "default"
+        lead_ms = _get_wake_ack_lead_ms()
+        cache_key = (reply, model_key, lead_ms)
+
+        with self._wake_word_lock:
+            cached = self._wake_ack_cache.get(cache_key)
+        if cached is not None and cached.exists() and cached.stat().st_size > 44:
+            return cached, True
+
+        synth_fn = getattr(voice_mod, "synthesize_piper_wav", None)
+        if not callable(synth_fn):
+            return None, False
+
+        _WAKE_ACK_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        digest = hashlib.sha256(f"{model_key}|{lead_ms}|{reply}".encode("utf-8")).hexdigest()[:16]
+        wav_path = _WAKE_ACK_CACHE_DIR / f"wake_ack_{digest}.wav"
+        tmp_path = wav_path.with_suffix(".wav.tmp")
+
+        ok = bool(synth_fn(reply, tmp_path, cancel_check=cancel_check))
+        if callable(cancel_check) and cancel_check():
+            logger.remove_file_quietly(tmp_path)
+            return None, False
+        if not ok or not tmp_path.exists() or tmp_path.stat().st_size <= 44:
+            logger.remove_file_quietly(tmp_path)
+            return None, False
+
+        try:
+            _trim_wav_silence(
+                tmp_path,
+                lead_ms=lead_ms,
+                trail_ms=DEFAULT_WAKE_ACK_TRAIL_MS,
+                threshold=_WAKE_ACK_SILENCE_THRESHOLD,
+            )
+        except Exception:
+            pass
+        os.replace(tmp_path, wav_path)
+
+        with self._wake_word_lock:
+            self._wake_ack_cache[cache_key] = wav_path
+        return wav_path, False
+
+    def _speak_wake_word_ack(self, reply: str) -> None:
+        """Speaks the short wake-word acknowledgment via cached Piper WAV and waits."""
+        cleaned = (reply or "").strip()
+        if not cleaned or self._shutdown_event.is_set() or self._turn_lock.locked():
+            return
+
+        ack_t0 = time.monotonic()
+        ok = False
+        cancelled = False
+        cache_hit = False
+        self._stop_speaking_event.clear()
+        self._speech_done_event.clear()
+        self._is_speaking = True
+        logger.log_event(
+            "wake_word_ack_start",
+            tier="TIER_1_AUTO",
+            detail=f"chars={len(cleaned)}",
+        )
+        try:
+            import voice
+
+            clear_fn = getattr(voice, "clear_stop", None)
+            if callable(clear_fn):
+                clear_fn()
+
+            def _is_cancelled() -> bool:
+                return (
+                    self._stop_speaking_event.is_set()
+                    or self._shutdown_event.is_set()
+                    or not self._wake_word_enabled
+                    or self._turn_lock.locked()
+                    or bool(getattr(voice, "is_stop_requested", lambda: False)())
+                )
+
+            wav_path, cache_hit = self._get_or_create_wake_ack_wav(
+                voice,
+                cleaned,
+                cancel_check=_is_cancelled,
+            )
+            cancelled = _is_cancelled()
+            if wav_path is not None and not cancelled:
+                play_fn = getattr(voice, "play_wav_mci", None)
+                if callable(play_fn):
+                    played = bool(
+                        play_fn(
+                            wav_path,
+                            stop_event=self._stop_speaking_event,
+                            on_start=None,
+                        )
+                    )
+                    cancelled = _is_cancelled()
+                    ok = played or cancelled
+            if not ok and not cancelled:
+                piper_err = ""
+                err_fn = getattr(voice, "get_piper_last_error", None)
+                if callable(err_fn):
+                    piper_err = str(err_fn() or "")
+                logger.log_event(
+                    "wake_word_ack_skipped",
+                    tier="TIER_1_AUTO",
+                    detail=f"piper_unavailable={piper_err or 'unknown'}",
+                    ok=False,
+                )
+        except Exception as exc:
+            logger.log_event(
+                "wake_word_ack_error",
+                tier="TIER_1_AUTO",
+                detail=logger.redact_secrets(str(exc)),
+                ok=False,
+            )
+        finally:
+            elapsed_ms = max(0, int((time.monotonic() - ack_t0) * 1000))
+            logger.log_event(
+                "wake_word_ack_done",
+                tier="TIER_1_AUTO",
+                detail=f"elapsed_ms={elapsed_ms} cache_hit={cache_hit} ok={ok} cancelled={cancelled}",
+                ok=bool(ok or cancelled),
+                extra={
+                    "elapsed_ms": elapsed_ms,
+                    "cache_hit": bool(cache_hit),
+                    "ok": bool(ok),
+                    "cancelled": bool(cancelled),
+                },
+            )
+            self._is_speaking = False
+            self._speech_done_event.set()
+
+    def _on_wake_word_detected(self, label: str, score: float) -> None:
+        """Handles a wake-word detection only while IDLE and enabled."""
+        if self._shutdown_event.is_set() or not self._wake_word_enabled:
+            return
+        if self.state != JarvisState.IDLE or self._is_speaking or self._turn_lock.locked():
+            return
+        with self._wake_word_lock:
+            if self._wake_word_ack_active:
+                return
+            self._wake_word_ack_active = True
+
+        detected_ts = time.monotonic()
+        logger.log_event(
+            "wake_word_detected",
+            tier="TIER_1_AUTO",
+            detail=f"label={label} score={score:.3f}",
+        )
+        worker = self._spawn_worker(
+            "jarvis-wake-ack",
+            self._run_wake_word_sequence,
+            detected_ts=detected_ts,
+        )
+        if worker is None:
+            with self._wake_word_lock:
+                self._wake_word_ack_active = False
+
+    def _run_wake_word_sequence(self, detected_ts: float | None = None) -> None:
+        """Releases wake-word mic, speaks 'Yes?' via Piper, then triggers voice turn."""
+        t_detected = time.monotonic() if detected_ts is None else detected_ts
+        try:
+            t_pause = time.monotonic()
+            self._wake_word_detector.pause(wait_timeout=1.0)
+            pause_stream_ms = max(0, int((time.monotonic() - t_pause) * 1000))
+            if (
+                self._shutdown_event.is_set()
+                or not self._wake_word_enabled
+                or self.state != JarvisState.IDLE
+                or self._turn_lock.locked()
+            ):
+                return
+
+            ack_ms = 0
+            if self._wake_word_reply:
+                t_ack = time.monotonic()
+                self._speak_wake_word_ack(self._wake_word_reply)
+                ack_ms = max(0, int((time.monotonic() - t_ack) * 1000))
+
+            if (
+                self._shutdown_event.is_set()
+                or not self._wake_word_enabled
+                or self.state != JarvisState.IDLE
+                or self._turn_lock.locked()
+                or self._stop_speaking_event.is_set()
+            ):
+                return
+
+            with self._wake_word_lock:
+                self._pending_wake_timing = {
+                    "detected_ts": t_detected,
+                    "pause_stream_ms": pause_stream_ms,
+                    "ack_ms": ack_ms,
+                }
+            self.trigger_voice_turn()
+        finally:
+            with self._wake_word_lock:
+                self._wake_word_ack_active = False
+            self._sync_wake_word_state()
+
+    # ------------------------------------------------------------------
     # Background timer watcher
     # ------------------------------------------------------------------
 
@@ -3370,6 +3817,10 @@ class JarvisTrayController:
                 "Push-to-Talk / Voice Turn",
                 lambda _icon, _item: self.trigger_voice_turn(),
                 default=True,
+            ),
+            pystray.MenuItem(
+                self._wake_word_menu_title,
+                lambda _icon, _item: self.toggle_wake_word(),
             ),
             pystray.MenuItem(
                 "Stop Speaking",
@@ -3483,6 +3934,7 @@ class JarvisTrayController:
         self._stop_listen_event.set()
         self.stop_speaking(log_request=False)
         self._hotkey_mgr.stop()
+        self._wake_word_detector.stop()
 
         with self._workers_lock:
             workers = list(self._active_workers)
@@ -3579,6 +4031,10 @@ class JarvisTrayController:
             name="jarvis-piper-warmup",
             daemon=True,
         ).start()
+
+        # Start optional hands-free wake-word listener off the tray thread when enabled.
+        if self._wake_word_enabled:
+            self._spawn_worker("jarvis-wake-word-start", self._start_wake_word_worker)
 
         self._icon = pystray.Icon(
             name="jarvis",

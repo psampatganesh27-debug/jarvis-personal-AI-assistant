@@ -10,7 +10,8 @@ Pillow
 keyboard
 piper-tts
 
-# Optional: fallback global hotkey listener & exact Windows volume control
+# Optional: fallback global hotkey listener, exact Windows volume control, & wake word
 pynput
 pycaw
 comtypes
+openwakeword

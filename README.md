@@ -111,6 +111,16 @@ Optional environment variables supported by the codebase:
 | `GEMINI_MODEL` | `gemini-3.5-flash-lite` | Gemini model name |
 | `WHISPER_MODEL` | `base` | `faster-whisper` model size/name |
 | `JARVIS_WHISPER_BEAM_SIZE` | `2` | Beam size for Whisper decoding |
+| `JARVIS_WHISPER_LANG` | `en` | Whisper language code (`auto` or empty string for auto-detection) |
+| `JARVIS_WAKE_WORD` | `false` | Enable local hands-free `"Hey Jarvis"` wake-word detection on startup |
+| `JARVIS_WAKE_WORD_DEVICE` | `2` | Pinned mic index or name substring for wake word & STT (skips WDM-KS) |
+| `JARVIS_TTS_LAPTOP_SPEAKER` | *(unset)* | Set to `1` to route ack/TTS/chimes to internal Realtek laptop speaker |
+| `JARVIS_TTS_OUTPUT_DEVICE` | *(unset)* | Explicit output device index or name substring for ack/TTS/chimes |
+| `JARVIS_WAKE_WORD_THRESHOLD` | `0.5` | Wake-word detection score threshold (`(0, 1]`) |
+| `JARVIS_WAKE_WORD_REPLY` | `Yes?` | Short spoken acknowledgment via cached Piper WAV before listening |
+| `JARVIS_WAKE_WORD_ACK_LEAD_MS` | `100` | Leading silence margin (ms) kept when trimming the wake-word ack WAV |
+| `JARVIS_WAKE_WORD_NEAR_MISS_MIN` | `0.25` | Lower bound of the throttled near-miss score logging band |
+| `JARVIS_WAKE_WORD_STALL_SEC` | `4.0` | Seconds without audio frames before logging a stall and requesting reopen |
 | `JARVIS_TRAILING_SILENCE_SEC` | `1.05` | Trailing silence threshold to stop recording |
 | `JARVIS_NO_SPEECH_TIMEOUT_SEC` | `2.2` | Max wait before aborting a silent capture |
 | `JARVIS_HOTKEY` | `ctrl+alt+j` | Global push-to-talk / barge-in hotkey |

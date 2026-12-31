@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 import edge_tts
+import logger
 from logger import remove_file_quietly
 
 DEFAULT_VOICE = "en-GB-RyanNeural"
@@ -28,6 +29,8 @@ DEFAULT_EDGE_TTS_RECEIVE_TIMEOUT_SEC = 6.0
 DEFAULT_EDGE_TTS_MAX_RETRIES = 1
 DEFAULT_EDGE_TTS_RETRY_DELAY_SEC = 0.3
 _VALID_LOCAL_ENGINES: frozenset[str] = frozenset({"piper", "edge", "off"})
+_HOSTAPI_PREFERENCE: tuple[str, ...] = ("mme", "directsound", "wasapi")
+_UNSET = object()
 
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
 _NUMBER_MARKER_RE = re.compile(r"(?m)^\s*(\d+)[.)]\s+")
@@ -141,6 +144,119 @@ def get_edge_retry_delay_sec() -> float:
 def get_edge_last_error() -> str:
     """Returns the last Edge TTS synthesis error string (empty if none)."""
     return _edge_last_error
+
+
+def get_tts_output_device_spec() -> int | str | None:
+    """Returns configured TTS output device from JARVIS_TTS_OUTPUT_DEVICE or JARVIS_TTS_LAPTOP_SPEAKER."""
+    raw = (os.getenv("JARVIS_TTS_OUTPUT_DEVICE") or "").strip()
+    if raw:
+        return int(raw) if raw.isdigit() else raw
+    laptop_flag = (os.getenv("JARVIS_TTS_LAPTOP_SPEAKER") or "").strip().lower()
+    if laptop_flag in {"1", "true", "yes", "on"}:
+        return "Speakers (Realtek"
+    return None
+
+
+def _out_hostapi_name(info: dict[str, Any], hostapis: list[dict[str, Any]]) -> str:
+    try:
+        idx = int(info.get("hostapi", -1))
+        if 0 <= idx < len(hostapis):
+            return str(hostapis[idx].get("name", ""))
+    except Exception:
+        pass
+    return ""
+
+
+def _out_hostapi_rank(api_name: str) -> int:
+    lower = (api_name or "").lower()
+    for rank, token in enumerate(_HOSTAPI_PREFERENCE):
+        if token in lower:
+            return rank
+    return len(_HOSTAPI_PREFERENCE)
+
+
+def resolve_output_device(
+    spec: Any = _UNSET,
+    sd: Any | None = None,
+) -> tuple[int | None, str]:
+    """Resolves a non-WDM-KS output device index and description for TTS/ack playback.
+
+    Returns (None, 'default') when no explicit output device is configured, or
+    (None, reason) if the requested device cannot be resolved safely.
+    """
+    target = get_tts_output_device_spec() if spec is _UNSET else spec
+    if target is None:
+        return None, "default"
+
+    if sd is None:
+        try:
+            import sounddevice as sd_mod
+
+            sd = sd_mod
+        except Exception as exc:
+            return None, f"sounddevice_unavailable:{exc}"
+
+    try:
+        devices = list(sd.query_devices())
+    except Exception as exc:
+        if isinstance(target, int):
+            return target, f"index={target}"
+        return None, f"query_devices_failed:{exc}"
+    try:
+        hostapis = list(sd.query_hostapis())
+    except Exception:
+        hostapis = []
+
+    if isinstance(target, int):
+        if 0 <= target < len(devices):
+            info = devices[target]
+            api = _out_hostapi_name(info, hostapis)
+            try:
+                max_out = int(info.get("max_output_channels", 0))
+            except Exception:
+                max_out = 0
+            if max_out > 0 and "wdm-ks" not in api.lower():
+                name = str(info.get("name", "unknown"))
+                return target, f"index={target} name={name!r} api={api or 'unknown'!r}"
+            return None, f"rejected_output_index={target} api={api or 'unknown'!r}"
+        return None, f"invalid_output_index={target}"
+
+    cleaned = str(target).strip()
+    if not cleaned:
+        return None, "default"
+    if cleaned.isdigit():
+        return resolve_output_device(int(cleaned), sd=sd)
+
+    needle = cleaned.lower()
+    exact: list[tuple[int, int]] = []
+    partial: list[tuple[int, int]] = []
+    for idx, info in enumerate(devices):
+        try:
+            max_out = int(info.get("max_output_channels", 0))
+            name = str(info.get("name", ""))
+        except Exception:
+            continue
+        if max_out <= 0:
+            continue
+        api = _out_hostapi_name(info, hostapis)
+        if "wdm-ks" in api.lower():
+            continue
+        lower_name = name.lower()
+        rank = _out_hostapi_rank(api)
+        if lower_name == needle:
+            exact.append((rank, idx))
+        elif needle in lower_name:
+            partial.append((rank, idx))
+
+    chosen_list = exact or partial
+    if not chosen_list:
+        return None, f"output_device_not_found:{cleaned!r}"
+    chosen_list.sort()
+    chosen_idx = chosen_list[0][1]
+    info = devices[chosen_idx]
+    name = str(info.get("name", "unknown"))
+    api = _out_hostapi_name(info, hostapis) or "unknown"
+    return chosen_idx, f"index={chosen_idx} name={name!r} api={api!r}"
 
 
 def _get_edge_communicate_params() -> frozenset[str]:
@@ -588,42 +704,102 @@ def _play_mp3_mci(
     return _play_mci_file(mp3_path, "mpegvideo", stop_event=stop_event, on_start=on_start)
 
 
+def _play_wav_sounddevice(
+    wav_path: Path,
+    *,
+    device: int | None,
+    stop_event: threading.Event | None = None,
+    on_start: Callable[[], None] | None = None,
+) -> bool:
+    """Plays a WAV file directly on a chosen sounddevice output device in cancellable blocks."""
+    ev = stop_event if stop_event is not None else _stop_event
+    if is_stop_requested() or ev.is_set():
+        return True
+    import numpy as np
+    import sounddevice as sd
+
+    with wave.open(str(wav_path), "rb") as wf:
+        sr = wf.getframerate()
+        channels = wf.getnchannels()
+        frames = wf.readframes(wf.getnframes())
+    if not frames:
+        return False
+    audio = np.frombuffer(frames, dtype=np.int16).reshape(-1, channels)
+    block = max(256, int(sr * 0.05))
+    stream_kwargs: dict[str, Any] = {
+        "samplerate": sr,
+        "channels": channels,
+        "dtype": "int16",
+    }
+    if device is not None:
+        stream_kwargs["device"] = device
+    with sd.OutputStream(**stream_kwargs) as stream:
+        if callable(on_start):
+            try:
+                on_start()
+            except Exception:
+                pass
+        for offset in range(0, len(audio), block):
+            if is_stop_requested() or ev.is_set():
+                break
+            stream.write(audio[offset : offset + block])
+    return True
+
+
 def play_wav_mci(
     wav_path: Path,
     *,
     stop_event: threading.Event | None = None,
     on_start: Callable[[], None] | None = None,
 ) -> bool:
-    """Fast Windows WAV playback via winmm MCI on the active output device."""
+    """Plays a WAV on the configured laptop speaker (via sounddevice) or default MCI output."""
+    requested_spec = get_tts_output_device_spec()
+    if requested_spec is not None:
+        device_idx, device_desc = resolve_output_device(requested_spec)
+        if device_idx is not None:
+            logger.log_event(
+                "tts_output_device",
+                tier="TIER_1_AUTO",
+                detail=f"backend=sounddevice device={device_desc}",
+            )
+            try:
+                return _play_wav_sounddevice(
+                    wav_path,
+                    device=device_idx,
+                    stop_event=stop_event,
+                    on_start=on_start,
+                )
+            except Exception as exc:
+                logger.log_event(
+                    "tts_output_fallback",
+                    tier="TIER_1_AUTO",
+                    detail=(
+                        f"failed_device={device_desc} "
+                        f"error={logger.redact_secrets(str(exc))} fallback=mci_default"
+                    ),
+                    ok=False,
+                )
+        else:
+            logger.log_event(
+                "tts_output_fallback",
+                tier="TIER_1_AUTO",
+                detail=f"requested={requested_spec!r} reason={device_desc} fallback=mci_default",
+                ok=False,
+            )
+
     if _play_mci_file(wav_path, "waveaudio", stop_event=stop_event, on_start=on_start):
         return True
-    # Fallback: sounddevice playback if MCI waveaudio fails on a picky driver.
+    # Fallback: sounddevice playback on default output if MCI waveaudio fails.
     ev = stop_event if stop_event is not None else _stop_event
     if is_stop_requested() or ev.is_set():
         return True
     try:
-        import numpy as np
-        import sounddevice as sd
-
-        with wave.open(str(wav_path), "rb") as wf:
-            sr = wf.getframerate()
-            channels = wf.getnchannels()
-            frames = wf.readframes(wf.getnframes())
-        if not frames:
-            return False
-        audio = np.frombuffer(frames, dtype=np.int16).reshape(-1, channels)
-        if callable(on_start):
-            try:
-                on_start()
-            except Exception:
-                pass
-        block = max(256, int(sr * 0.05))
-        with sd.OutputStream(samplerate=sr, channels=channels, dtype="int16") as stream:
-            for offset in range(0, len(audio), block):
-                if is_stop_requested() or ev.is_set():
-                    break
-                stream.write(audio[offset : offset + block])
-        return True
+        return _play_wav_sounddevice(
+            wav_path,
+            device=None,
+            stop_event=stop_event,
+            on_start=on_start,
+        )
     except Exception:
         return False
 
