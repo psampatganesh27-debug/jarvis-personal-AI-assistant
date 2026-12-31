@@ -1,54 +1,253 @@
-# Jarvis Personal Assistant (v1.0)
+# Jarvis
 
-Local-first Windows system-tray voice assistant built with Python. Handles fast local commands (time, timers, app/PWA launches) with zero API calls, falls back to Gemini (`gemini-3.5-flash-lite`) for open-ended queries, and enforces a visual Tier 3 confirmation gate before mutating files.
+Local-first Windows system-tray voice assistant written in Python. Handles common desktop commands locally with zero API calls, enforces an allowlist-based safety policy before launching apps or running actions, and falls back to Gemini (`gemini-3.5-flash-lite` by default) for open-ended queries and clipboard explanation.
 
-## Core Architecture
+## 1. Overview & Architecture
 
-- `tray.py` — System-tray controller (`pystray` + `Pillow`), global hotkey listener (`Ctrl+Alt+J`), state management (`Idle`, `Listening`, `Speaking`, `Sleeping`), background timer watcher, and interruptible speech playback.
-- `router.py` — Intent routing between zero-API local commands (`time`, `timer_add`, `launch_app`, Tier 3 `notes/` appends) and cloud Gemini fallback.
-- `ui_confirm.py` — Always-on-top Tkinter confirmation popup with a 25-second auto-cancel timer for Tier 3 actions.
-- `logger.py` — Rotating structured JSON logs written to `logs/jarvis.log`.
-- `apps.json` — Local executable and PWA path allowlist.
-- `voice.py` / `listen.py` — Speech-to-text (`faster-whisper` on CPU, lazy-loaded on first voice turn) and text-to-speech (`edge-tts`).
+Jarvis runs as a single-instance Windows system-tray application (`project/tray.py`) using a named Win32 mutex (`Local\JarvisTrayControllerMutex`).
 
-## Setup (Windows)
+### Core Modules (`project/`)
 
-1. **Virtual environment**
-   cd C:\JarvisWorkspace\project
-   C:\JarvisWorkspace\.venv\Scripts\Activate.ps1
+- **`tray.py`** — System-tray controller (`pystray` + `Pillow`), global hotkey manager (`keyboard` with `pynput` fallback), Win32 status capsule overlay, barge-in handling, background Whisper/Piper warmup, conversation memory, single-instance guard, crash/fault hooks, and Gemini fallback calls.
+- **`router.py`** — Intent router that normalizes transcripts (strips filler prefixes, fixes common STT mishearings) and dispatches local fast-path commands (scenes, apps/PWAs/folders/UWP, YouTube PWA search, web search, volume/media controls, clipboard read/copy/explain, screenshots, exact-match power actions, time/date, system status) or returns a `cloud_gemini` route.
+- **`policy.py`** — Security policy and allowlist validator (`ActionTier.TIER_1_AUTO` and `ActionTier.BLOCKED`). Loads `project/apps.json` merged over minimal defaults, blocks shell/system/registry utilities, validates Chrome `app_id` and `args`, and fails closed for non-allowlisted targets.
+- **`tools.py`** — Read-only `system_status()` tool exposed to Gemini (local clock, OS, Python version, free disk space, and whether `GEMINI_API_KEY` is set).
+- **`voice.py`** — Speech synthesis module using local **Piper** (`piper-tts` + cached ONNX model) by default for both local and Gemini replies, with automatic fallback to **Edge TTS** (`edge-tts`) when Piper is unavailable, or explicit `edge`/`off` mode via environment variables. Plays audio via WinMM MCI with `sounddevice` fallback for WAV and a PowerShell `MediaPlayer` fallback for MP3.
+- **`logger.py`** — Structured rotating UTF-8 JSONL logger (`project/logs/jarvis.log`, 2 MB max × 3 backups) with secret redaction for API keys, tokens, JWTs, AWS keys, credentialed URLs, and secret environment variable values.
 
-2. **Install dependencies**
-   pip install -r requirements.txt
-   pip install pystray Pillow keyboard
-   Install pycaw and comtypes for exact Windows volume percentage control in router.py
+### Request Pipeline
 
-3. **Environment variables (never commit)**
-   GEMINI_API_KEY=your_api_key_here
-   GEMINI_MODEL=gemini-3.5-flash-lite
-   WHISPER_MODEL=base
+```text
+Global Hotkey (Ctrl+Alt+J) or Tray Menu
+  -> Chime + Listening overlay (barges in immediately if TTS is playing)
+  -> Audio capture (sounddevice) + trailing-silence / no-speech detection
+  -> Local STT (faster-whisper on CPU, int8)
+  -> Transcript normalization + router.CommandRouter
+       ├── Blocked by policy.py      -> Spoken/logged refusal
+       ├── Local fast-path intent    -> Execute locally (zero Gemini API call)
+       └── cloud_gemini / explain    -> Gemini API (with bounded turn memory)
+  -> TTS playback (voice.py: Piper default, Edge TTS fallback)
+  -> Status capsule overlay updates (Listening / Thinking / Speaking / Action / Badge)
+```
 
-4. **Verify app paths**
-   Check that every executable path in apps.json exists on disk.
+---
 
-## Usage & Controls
+## 2. Features & Utility
 
-1. **Start the assistant from inside the project directory:**
-   python tray.py
+- **Global Hotkey & Barge-In**: Press `Ctrl+Alt+J` (configurable via `JARVIS_HOTKEY`) to start a voice turn or trigger **Push-to-Talk / Voice Turn** from the tray menu. Pressing the hotkey while Jarvis is speaking immediately cancels active TTS, debounces accidental double-presses (350 ms), waits for playback teardown, and starts listening.
+- **Status Capsule Overlay**: Lightweight Win32 floating pill overlay showing live states, transient action confirmations, and temporary badges such as `FALLBACK` or `RESTARTED`. Positioned via `JARVIS_PILL_POS` (`top_center`, `bottom_right`, or `bottom_left`).
+- **Local Whisper STT & Piper TTS**:
+  - **STT**: `faster-whisper` runs locally on CPU (`compute_type="int8"`), warmed up in a background thread on startup. Default model is `base` (`WHISPER_MODEL`). Includes a low-confidence / clipped-noise filter before hitting Gemini.
+  - **TTS**: Piper (`en_US-hfc_male-medium.onnx` by default) is warmed up in the background and used first for both local and Gemini replies. If Piper fails or the model is missing, `voice.py` automatically falls back to `edge-tts` (and vice versa if `edge` is explicitly selected via env var and fails offline/times out).
+- **Workspace Scenes**: Configured in `project/scenes.json` (hot-reloaded safely; malformed edits preserve the last known good config). Ships with six starter scenes: `study`, `project`, `music`, `sports`, `gaming`, and `movie`. Each scene can launch allowlisted apps, PWAs, folders, or UWP targets while skipping apps that are already running.
+- **App, PWA, Folder & UWP Launches**: Driven by `project/apps.json`, supporting:
+  - Plain executable path strings
+  - Existing directory path strings or `{ "type": "folder", "path": "..." }` dicts
+  - UWP targets (`shell:AppsFolder\...` strings or `{ "type": "uwp", "uri": "..." }` dicts)
+  - Structured Chrome PWA dicts (`exe`, `profile`, `app_id`, optional `args`, optional `lnk`)
+- **JioHotstar Aliases**: Common STT variants (`hotstar`, `hot star`, `jiohotstar`, `jio hotstar`, `geo hotstar`, `gio hotstar`, `heart star`, `hard start`, `heart style`, `jio star`, `geo star`) resolve to JioHotstar and map to the `"hot star"` or `"jiohotstar"` allowlist entry.
+- **YouTube PWA Search**: `"search youtube for <query>"` launches the configured Chrome YouTube PWA directly with the encoded search URL (`shell=False`). If the `youtube` PWA entry is missing, malformed, or fails to launch, Jarvis logs a `youtube_pwa_fallback` warning and falls back to standard Chrome.
+- **Media & Volume Controls**:
+  - Media keys: play/pause/stop music or video, next/skip track, previous track (with optional `on spotify` / `on youtube` suffix note).
+  - Volume: set exact percentage, turn up/down, mute/unmute. Uses `pycaw` + `comtypes` for exact Windows endpoint control when installed, with Win32 `keybd_event` fallback.
+- **Clipboard Read, Copy & Explain**:
+  - Read or copy text directly via Win32 clipboard APIs (`ctypes`).
+  - `"explain this to me"` / `"explain my clipboard"` checks for empty text and sensitive secrets first, truncates to 250 words / 1500 characters, and sends a read-only spoken-friendly prompt to Gemini.
+- **Local Screenshots**: `"take a screenshot"` / `"capture screen"` grabs the primary monitor only using `PIL.ImageGrab` in a background worker and saves `jarvis_YYYYMMDD_HHMMSS.png` to the Windows Screenshots Known Folder (falling back to `~/Pictures/Screenshots`), with numeric suffix collision handling.
+- **Exact-Match Power Commands**: Only exact normalized phrases trigger **Shutdown** (`shutdown`, `shut down`, `shut down pc`, `shut down laptop`, `shut down the laptop`) or **Restart** (`restart`, `restart pc`, `restart laptop`, `restart the laptop`, `reboot`)—never substring matches. Before running `shutdown.exe`, Jarvis speaks confirmation, stops TTS, closes visible user windows cleanly via `WM_CLOSE`, and waits briefly. **Note:** Lock and Sleep Windows power commands were removed.
+- **Local Utilities**: Current time/date, web search, and `system_status`.
 
-- Push-to-Talk: Press Ctrl+Alt+J or right-click the tray icon -> Push-to-Talk / Voice Turn.
-- Ascending two-tone chime = listening started.
-- Descending two-tone chime = recording stopped.
-- Stop Speaking: Right-click the tray icon -> Stop Speaking to cut off active playback immediately.
-- Sleep / Wake: Toggle via the tray menu.
-- Logs: Right-click -> Open Logs (or tail in PowerShell: Get-Content .\logs\jarvis.log -Wait -Tail 15).
-- Exit: Right-click -> Exit for clean teardown of hotkey listeners, timer watcher, and tray icon.
+### Tray Menu
 
-## Known v1.0 Quirks & v2 Backlog
+Right-click the Jarvis tray icon to access:
+- Current status header (disabled label)
+- Standby / wake toggle (pauses or resumes tray state)
+- **Push-to-Talk / Voice Turn** (default action)
+- **Stop Speaking**
+- **Reset Memory**
+- **Open Logs**
+- **Restart Jarvis**
+- **Exit** (writes `project/logs/.manual_exit` so the watchdog stops cleanly)
 
-- First voice turn delay: Whisper base lazy-loads on the first voice turn (~1–2s once cached; slower on first download) to keep tray startup instant.
-- Spoken "exit": Saying "exit" currently falls through to Gemini; use the tray menu Exit for clean shutdown until it is added as a local intent.
-- Planned v2 polish: Faster edge-tts pacing and chunk prefetching, shorter spoken timer confirmations (omitting random IDs), and phonetic aliases for tricky app names.
+---
 
-## Version History
+## 3. Setup & Installation
 
-v1.0 — Locked baseline with tray controller, local/cloud routing, Tier 3 Tkinter confirmation, rotating JSON logs, lazy-loaded STT, and immediate speech interruption.
+### Prerequisites
+
+- **OS**: Windows (uses Win32 APIs for tray, overlay, clipboard, audio, screenshots, UWP/folder launches, and Scheduled Tasks)
+- **Python**: Python 3.14 (project virtual environment tested with `Python 3.14.5`)
+- **Virtual environment**: Expected at `C:\JarvisWorkspace\.venv` (the PowerShell scripts in `project/scripts/` resolve `.venv\Scripts\pythonw.exe` / `python.exe` relative to the workspace root)
+
+### 1. Create the virtual environment & install dependencies
+
+```powershell
+cd C:\JarvisWorkspace
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r project\requirements.txt
+```
+
+`project/requirements.txt` includes:
+- **Core**: `python-dotenv`, `google-genai`, `edge-tts`, `sounddevice`, `numpy`, `faster-whisper`, `av<19`, `pystray`, `Pillow`, `keyboard`, `piper-tts`
+- **Optional (included in the file)**: `pynput` (fallback global hotkey listener if `keyboard` is unavailable), `pycaw` and `comtypes` (exact Windows master volume control)
+
+### 2. Configure `project/.env`
+
+Create `project/.env` (gitignored; never commit):
+
+```dotenv
+GEMINI_API_KEY=your_gemini_api_key_here
+GEMINI_MODEL=gemini-3.5-flash-lite
+WHISPER_MODEL=base
+JARVIS_HOTKEY=ctrl+alt+j
+```
+
+Optional environment variables supported by the codebase:
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `GEMINI_API_KEY` | *(required for Gemini)* | API key for Gemini cloud fallback and clipboard explain |
+| `GEMINI_MODEL` | `gemini-3.5-flash-lite` | Gemini model name |
+| `WHISPER_MODEL` | `base` | `faster-whisper` model size/name |
+| `JARVIS_WHISPER_BEAM_SIZE` | `2` | Beam size for Whisper decoding |
+| `JARVIS_TRAILING_SILENCE_SEC` | `1.05` | Trailing silence threshold to stop recording |
+| `JARVIS_NO_SPEECH_TIMEOUT_SEC` | `2.2` | Max wait before aborting a silent capture |
+| `JARVIS_HOTKEY` | `ctrl+alt+j` | Global push-to-talk / barge-in hotkey |
+| `JARVIS_TTS_ENGINE` | `piper` | Default TTS engine (`piper`, `edge`, or `off`) |
+| `JARVIS_TTS_LOCAL_ENGINE` | *(uses `JARVIS_TTS_ENGINE`)* | Override TTS engine for local replies |
+| `JARVIS_GEMINI_TTS_ENGINE` | *(uses `JARVIS_TTS_ENGINE`)* | Override TTS engine for Gemini replies |
+| `JARVIS_PIPER_MODEL_PATH` | `models/piper/en_US-hfc_male-medium.onnx` | Path to local Piper ONNX model (relative to `project/` if not absolute) |
+| `JARVIS_VOICE` | `en-GB-RyanNeural` | Edge TTS voice used when Edge is active/fallback |
+| `JARVIS_EDGE_TTS_TIMEOUT_SEC` | `6.0` | Per-chunk Edge TTS timeout |
+| `JARVIS_EDGE_TTS_CONNECT_TIMEOUT_SEC` | `4` | Edge TTS connect timeout (seconds) |
+| `JARVIS_EDGE_TTS_RECEIVE_TIMEOUT_SEC` | `6` | Edge TTS receive timeout (seconds) |
+| `JARVIS_EDGE_TTS_MAX_RETRIES` | `1` | Edge TTS max retries |
+| `JARVIS_EDGE_TTS_RETRY_DELAY_SEC` | `0.3` | Edge TTS retry delay (seconds) |
+| `JARVIS_MEMORY_TURNS` | `14` | Retained conversation turns (clamped `1`–`20`) |
+| `JARVIS_PILL_POS` | `top_center` | Overlay position (`top_center`, `bottom_right`, `bottom_left`) |
+| `JARVIS_PILL_SHOW_SPEAKING` | `true` | Show pill while speaking |
+| `JARVIS_PILL_DONE_MS` | `700` | Transient action pill duration (ms, `0`–`5000`) |
+| `JARVIS_TOAST_ON_SPEAK` | `false` | Show tray toast notifications when speaking |
+| `JARVIS_CHIMES` | `true` | Play listen start/stop audio chimes |
+
+### 3. Configure `project/apps.json` & review `project/scenes.json`
+
+```powershell
+Copy-Item project\apps.example.json project\apps.json
+```
+
+Edit `project/apps.json` with your own local executable, folder, UWP, and Chrome PWA entries (replacing `C:\Users\YourName\...` placeholders). Review `project/scenes.json` to make sure every app name listed in your scenes exists in `project/apps.json`.
+
+### 4. Download the local Piper voice model
+
+Place the ONNX voice model and its companion JSON config under `project/models/piper/`:
+
+- `project/models/piper/en_US-hfc_male-medium.onnx`
+- `project/models/piper/en_US-hfc_male-medium.onnx.json`
+
+(Or point `JARVIS_PIPER_MODEL_PATH` to a different `.onnx` model that has a matching `.onnx.json` file alongside it.)
+
+**Why these files are gitignored:** Large binary model weights (`**/models/piper/*.onnx*`) bloat Git repositories, and `project/apps.json`, `project/.env`, and `project/logs/` contain machine-specific paths, API keys, or runtime activity.
+
+### 5. Run manually
+
+```powershell
+cd C:\JarvisWorkspace\project
+..\.venv\Scripts\python.exe tray.py
+```
+
+---
+
+## 4. Startup & Watchdog
+
+Helper PowerShell scripts live in `project/scripts/`:
+
+- **Register logon startup (`project/scripts/install_startup.ps1`)** — Creates the `JarvisTray` Windows Scheduled Task for the current user to launch `tray.py` windowless via `.venv\Scripts\pythonw.exe` 10 seconds after logon (configured to run on battery power).
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File .\project\scripts\install_startup.ps1
+  ```
+- **Run with auto-restart watchdog (`project/scripts/start_jarvis_watchdog.ps1`)** — Launches `tray.py` with `JARVIS_WATCHDOG=1` and restarts it 2 seconds after any unexpected exit. Stops cleanly only when **Exit** is chosen from the tray menu (which creates `project/logs/.manual_exit`). Pass `-Console` to use `python.exe` instead of `pythonw.exe`.
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File .\project\scripts\start_jarvis_watchdog.ps1
+  # Optional console mode:
+  powershell -ExecutionPolicy Bypass -File .\project\scripts\start_jarvis_watchdog.ps1 -Console
+  ```
+- **Remove logon startup (`project/scripts/uninstall_startup.ps1`)** — Stops (if running) and unregisters the `JarvisTray` Scheduled Task.
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File .\project\scripts\uninstall_startup.ps1
+  ```
+
+### Logs
+
+All runtime logs are written inside `project/logs/` (gitignored):
+- `project/logs/jarvis.log` — Structured rotating JSONL event log (open quickly via tray menu **Open Logs**).
+- `project/logs/faulthandler.log` — Native/C-level crash dumps captured by Python `faulthandler`.
+- `project/logs/watchdog.log` — Watchdog start, unexpected exit, restart, manual exit, and stop records.
+- `project/logs/.manual_exit` — Temporary sentinel written on manual tray exit so the watchdog halts.
+
+---
+
+## 5. Security, Privacy & Configuration Boundaries
+
+### Secret Redaction (`logger.py` & `router.py`)
+
+Both log output (`jarvis.log`) and clipboard explanation checks (`router.contains_sensitive_text()`) share `logger.redact_secrets()`, which redacts:
+- Google/Gemini API keys (`AIza...`), OpenAI/Anthropic-style keys (`sk-...`), GitHub tokens (`gh*_...`, `github_pat_...`), Slack tokens (`xox*-...`)
+- JWTs (`eyJ...`)
+- AWS access key IDs (`AKIA...`, `ASIA...`)
+- Credentialed database/broker URLs (`postgres://`, `postgresql://`, `mysql://`, `mongodb://`, `mongodb+srv://`, `redis://`, `amqp://` and `*s://` variants)
+- `Authorization: Bearer ...` / `Bearer ...` headers and common `key=value` secret fields
+- Exact values of any non-empty environment variable (>= 8 chars) whose name contains `KEY`, `SECRET`, `TOKEN`, `PASSWORD`, or `CREDENTIAL`
+
+`router.py` additionally checks for PEM private key headers (`-----BEGIN ... PRIVATE KEY-----`) before allowing clipboard text to be sent to Gemini.
+
+### App Launch & Command Validation (`policy.py`)
+
+- Non-allowlisted apps fail closed (`BLOCKED`).
+- Shell, system, and registry utilities (`cmd`, `powershell`, `pwsh`, `bash`, `wsl`, `reg`, `regedit`, `diskpart`, `bcdedit`, etc.) are blocked by executable name and dangerous command patterns.
+- Chrome PWA `app_id` values must strictly match `^[a-z]{32}$`.
+- `entry["args"]` rejects unsafe shell/control characters (`;`, `&`, `|`, `` ` ``, `<`, `>`, `$(`, `\r`, `\n`, `\x00`) and unexpected flags. Allowed flags are restricted to safe window flags (`--new-window`, `--new-tab`, `--incognito`, `--inprivate`, `--private`, `--start-maximized`, `--start-minimized`, `--fullscreen`, `--kiosk`, `--maximized`, `--minimized`, `--reuse-window`), `--app=http(s)://...`, and `--profile-directory=` matching `^[A-Za-z0-9 _.-]+$`, plus safe non-flag positional arguments.
+
+### What Stays Local vs. Safe to Commit
+
+- **Local only (gitignored)**: `.env`, `project/apps.json`, `project/logs/`, `**/models/piper/*.onnx*`, `.venv/`, `__pycache__/`, `*.pyc`
+- **Safe to commit**: Source modules (`project/*.py`), `project/apps.example.json`, `project/scenes.json`, `project/requirements.txt`, `project/scripts/*.ps1`, unit tests (`project/test_*.py`), `.gitignore`, and `README.md`
+
+### Troubleshooting
+
+- **Tray fails to start / duplicate instance**: Jarvis prevents two instances via a named Win32 mutex. Check Task Manager for an existing `pythonw.exe` / `python.exe` running `tray.py`, or inspect `project/logs/jarvis.log`.
+- **No voice / `FALLBACK` badge shown**: Confirm both `en_US-hfc_male-medium.onnx` and `.onnx.json` exist in `project/models/piper/` (or verify `JARVIS_PIPER_MODEL_PATH`). When Piper fails, Jarvis automatically falls back to `edge-tts`.
+- **Global hotkey not working**: Ensure `keyboard` (or fallback `pynput`) is installed in `.venv` and check `hotkey_registered` / `hotkey_unavailable` entries in `project/logs/jarvis.log`.
+- **Volume percentage is approximate**: Install `pycaw` and `comtypes` for exact Windows endpoint volume control.
+- **Gemini replies fail**: Verify `GEMINI_API_KEY` is set in `project/.env` and check network connectivity or rate-limit messages.
+- **App or YouTube PWA falls back or is blocked**: Confirm the path exists on disk, `app_id` is 32 lowercase letters, and `args` contain only allowed flags without shell metacharacters.
+
+---
+
+## 6. Testing & Contributing
+
+### Running the Test Suite
+
+```powershell
+cd C:\JarvisWorkspace\project
+..\.venv\Scripts\python.exe -m unittest discover -s . -p "test_*.py" -v
+```
+
+Current test files in `project/`:
+- `test_barge_in.py` — TTS barge-in cancellation, debounce guard, and teardown timeout logging
+- `test_clipboard_explain.py` — Empty clipboard handling, secret blocking, truncation caps, Gemini prompt routing, and non-interference
+- `test_jiohotstar_aliases.py` — JioHotstar STT alias resolution, direct key support, and non-interference
+- `test_media_play_pause.py` — Media play/pause/stop phrasing and spoken replies
+- `test_power_commands.py` — Exact-match Shutdown/Restart validation, rejection of unrelated phrases, and tray shutdown sequence
+- `test_scenes.py` — Scene loading/reload fallback, running-app skipping, folder/UWP entries, optional volume, error isolation, and non-interference
+- `test_screenshot.py` — Filename formatting/collision handling, folder fallback, background capture worker, and overlay behavior
+- `test_youtube_pwa.py` — YouTube PWA launch argv, fallback warnings on malformed/missing entries, and tray deferred launch fallback
+
+### Contributing
+
+Keep changes minimal, Windows-safe (`shell=False`, allowlist-first in `policy.py`), and covered by `unittest` tests under `project/`. Never commit `.env`, `project/apps.json`, logs, or `.onnx` voice model files.
+
+### License & Disclaimer
+
+No `LICENSE` file is currently present in this repository. Add your preferred open-source license (for example, MIT) before public distribution. Until a license is added, all rights are reserved by the repository author.
